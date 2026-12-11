@@ -28,6 +28,7 @@ CLEANUP="yes"
 CLEANUPALL="no"
 KMSG=""
 TIMEOUT_DEBUG=""
+WEBSERVER=""
 LOOPBACK="yes"
 STACK_TRACER="no"
 FILESIZE="4G"
@@ -264,10 +265,22 @@ declare -A testdb=(["mmp"]=1226 ["fault"]=908 ["events"]=774 ["raidz"]=712
 #
 # "acl,alloc_class,append,async_destroy,atime,block_cloning,bootfs, ..."
 #
+# USAGE:
+# 	split_tags [option]
+#
+# option:
+# 	"descending": Return runtime ordered list instead of alphabetically sorted.
+#
 split_tags() {
 	# Get numerator and denominator
 	NUM=$(echo "$TAGS" | cut -d/ -f1)
 	DEN=$(echo "$TAGS" | cut -d/ -f2)
+
+	option=""
+	if [ $# == 1 ] ; then
+		option="$1"
+	fi
+
 	# At the point this is called, RUNFILES will contain a comma separated
 	# list of full paths to the runfiles, like:
 	#
@@ -373,8 +386,16 @@ split_tags() {
 	#
 	# Sort the list alphabetically and make it comma separated.  Remove
 	# the trailing comma.
-	echo "${tests[$NUM]}" | sed 's/ /\n/g' | \
-		sort | xargs printf "%s," | sed -E 's/,$//'
+	#
+	# The user can pass $option="descending" to get the list in descending
+	# order.
+	if [ "$option" == "descending" ] ; then
+		echo "${tests[$NUM]}" | sed 's/ /\n/g' | \
+			xargs printf "%s," | sed -E 's/,$//'
+	else
+		echo "${tests[$NUM]}" | sed 's/ /\n/g' | \
+			sort | xargs printf "%s," | sed -E 's/,$//'
+	fi
 }
 
 #
@@ -472,13 +493,66 @@ constrain_path() {
 	fi
 }
 
+# Startup a lightweight webserver and serve up the test group names.
+# Each HTTP GET will return a single plaintext string with the next test group
+# name (like "zpool_list").  This function returns once all the
+# test group names have been served up.
+do_webserver() {
+	CLEANUP="no"
+	TAGS="1/1"
+	csvtags=$(split_tags "descending")
+	# csvtags looks like:
+	#
+	# mmp,fault,events,raidz,l2arc,slog,zpool_scrub,zpool_import ...
+	#
+	# First, replace commas with spaces
+	groups=${csvtags//,/ }
+
+	# Serve the test group names on /tag (204 when empty) and status on /.
+	exec python3 -c '
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import sys
+groups = sys.stdin.read().split()
+class SimpleHandler(BaseHTTPRequestHandler):
+  timeout = 5
+
+  def do_GET(self):
+    if self.path == "/":
+      body = f"{len(groups)} left\n".encode()
+    elif self.path == "/tag":
+      if not groups:
+        self.send_response(204)
+        self.end_headers()
+        return
+      body = f"{groups.pop(0)}\n".encode()
+    else:
+      self.send_error(404)
+      return
+    self.send_response(200)
+    self.send_header("Content-type", "text/plain; charset=utf-8")
+    self.send_header("Content-Length", str(len(body)))
+    self.end_headers()
+    self.wfile.write(body)
+
+HTTPServer.request_queue_size = 64
+server = HTTPServer(("0.0.0.0", 8080), SimpleHandler)
+try:
+    server.serve_forever()
+except KeyboardInterrupt:
+    server.server_close()
+finally:
+    server.server_close()
+' <<< "$groups"
+
+}
+
 #
 # Output a useful usage message.
 #
 usage() {
 cat << EOF
 USAGE:
-$0 [-hvqxkfS] [-s SIZE] [-r RUNFILES] [-t PATH] [-u USER]
+$0 [-hvqxkfSW] [-s SIZE] [-r RUNFILES] [-t PATH] [-u USER]
 
 DESCRIPTION:
 	ZFS Test Suite launch script
@@ -493,6 +567,7 @@ OPTIONS:
 	-K          Log test names to /dev/kmsg
 	-f          Use files only, disables block device tests
 	-O          Dump debugging info to /dev/kmsg on test timeout
+	-W	    Serve up test group names as a webserver at port 8080
 	-S          Enable stack tracer (negative performance impact)
 	-c          Only create and populate constrained path
 	-R          Automatically rerun failing tests
@@ -531,7 +606,7 @@ $0 -x
 EOF
 }
 
-while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:' OPTION; do
+while getopts 'hvqxkKfScRmOWn:d:Ds:r:?t:T:u:I:' OPTION; do
 	case $OPTION in
 	h)
 		usage
@@ -576,6 +651,9 @@ while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:' OPTION; do
 		;;
 	O)
 		TIMEOUT_DEBUG="yes"
+		;;
+	W)
+		WEBSERVER="yes"
 		;;
 	d)
 		FILEDIR="$OPTARG"
@@ -682,6 +760,7 @@ TAGS=${TAGS:='functional'}
 #
 # Attempt to locate the runfiles describing the test workload.
 #
+RUNFILE_DIR=${RUNFILE_DIR:-${0%/*}/../tests/runfiles}
 R=""
 IFS=,
 for RUNFILE in $RUNFILES; do
@@ -698,6 +777,11 @@ for RUNFILE in $RUNFILES; do
 done
 unset IFS
 RUNFILES=${R#,}
+
+if [ "$WEBSERVER" == "yes" ] ; then
+	do_webserver
+	exit
+fi
 
 # The tag can be a fraction to indicate which portion of ZTS to run, Like
 #

@@ -118,6 +118,23 @@ if [ -z ${1:-} ]; then
   TESTS='$HOME/zfs/.github/workflows/scripts/qemu-6-tests.sh'
   date "+%s" > /tmp/tsstart
 
+  if [ "$CI_TYPE" = "quick" ]; then
+    QUEUE_RUNFILES="sanity.run"
+  elif [[ "$OS" == freebsd* ]]; then
+    QUEUE_RUNFILES="common.run,freebsd.run"
+  else
+    QUEUE_RUNFILES="common.run,linux.run"
+  fi
+  echo "Starting ZTS webserver"
+  SCRIPT_COMMON=/dev/null "$HOME/work/zfs/zfs/scripts/zfs-tests.sh" \
+    -r "$QUEUE_RUNFILES" -W > /var/tmp/nohup.txt 2>&1 &
+  WEBSERVER_PID=$!
+  trap 'kill "$WEBSERVER_PID" 2>/dev/null || true' EXIT
+  curl -sf --retry 10 --retry-connrefused --retry-delay 1 \
+    http://127.0.0.1:8080/ >/dev/null || {
+    cat /var/tmp/nohup.txt >&2; exit 1
+  }
+
   for ((i=1; i<=VMs; i++)); do
     echo 0 > /tmp/ctr-vm${i}
     IP="192.168.122.1$i"
@@ -253,7 +270,17 @@ fi
 
 # run functional testings and save exitcode
 cd /var/tmp
-TAGS=$NUM/$DEN
+
+# The host runner runs 'zts-tests.sh -W' which starts up a little webserver.
+# That webserver returns a new test group name (like 'zpool_list') on each
+# HTTP GET. That way, all the VMs can request "the next test" from a centralized
+# place, which should balance out the total test runtime.
+#
+# We can get away with hardcoding the runner's IP here since libvirt always
+# uses 192.168.122.1 for the virtual bridge to the VM host.
+RUNNER_IP=192.168.122.1
+TAGS="http://$RUNNER_IP:8080/tag"
+
 sudo dmesg -c > dmesg-prerun.txt
 mount > mount.txt
 df -h > df-prerun.txt
