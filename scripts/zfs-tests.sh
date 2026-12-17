@@ -38,6 +38,7 @@ DISKS=${DISKS:-""}
 SINGLETEST=""
 SINGLETESTUSER="root"
 TAGS=""
+SERVE_ADDR=""
 ITERATIONS=1
 ZFS_DBGMSG="$STF_SUITE/callbacks/zfs_dbgmsg.ksh"
 ZFS_DMESG="$STF_SUITE/callbacks/zfs_dmesg.ksh"
@@ -373,8 +374,68 @@ split_tags() {
 	#
 	# Sort the list alphabetically and make it comma separated.  Remove
 	# the trailing comma.
+	if [ "${1:-}" = "descending" ] ; then
+		echo "${tests[$NUM]}"
+		return
+	fi
 	echo "${tests[$NUM]}" | sed 's/ /\n/g' | \
 		sort | xargs printf "%s," | sed -E 's/,$//'
+}
+
+#
+# Serve runfile tags longest-first over HTTP at [HOST:]PORT.
+# GET /tag pops the next tag (200, or 204 when empty); GET / returns status.
+#
+serve_tags() {
+	local host="0.0.0.0"
+	local port="$1"
+
+	CLEANUP="no"
+	command -v python3 >/dev/null || fail "python3 is required for -Q"
+	if [[ "$1" == *:* ]]; then
+		host="${1%:*}"
+		port="${1##*:}"
+	fi
+	[[ "$port" =~ ^[0-9]+$ ]] || fail "Invalid -Q port: $port"
+
+	TAGS="1/1"
+	exec python3 -c '
+from collections import deque
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import sys
+
+tags = deque(sys.stdin.read().split())
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 5
+
+    def do_GET(self):
+        if self.path == "/":
+            body = f"{len(tags)} left\n".encode()
+        elif self.path == "/tag":
+            if not tags:
+                self.send_response(204)
+                self.end_headers()
+                return
+            body = f"{tags.popleft()}\n".encode()
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+HTTPServer.request_queue_size = 64
+with HTTPServer((sys.argv[1], int(sys.argv[2])), Handler) as srv:
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+' "$host" "$port" <<< "$(split_tags descending)"
 }
 
 #
@@ -504,11 +565,13 @@ OPTIONS:
 	-r RUNFILES Run tests in RUNFILES (default: ${DEFAULT_RUNFILES})
 	-t PATH|NAME  Run single test at PATH relative to test suite,
 	                or search for test by NAME
+	-Q ADDR     Serve runfile tags longest-first over HTTP at [HOST:]PORT
+	            on /tag (and status on /) for -T <URL> clients.
 	-T TAGS     Comma separated list of tags (default: 'functional')
 	            Alternately, specify a fraction like "1/3" or "2/3" to
-		     run the first third of tests or 2nd third of the tests.  This
-		     is useful for splitting up the test amongst different
-		     runners.
+		     run the first third of tests or 2nd third of the tests, or
+		     an HTTP(S) URL (e.g. "http://host:8585/tag") to pull tags
+		     dynamically from a -Q tag queue server.
 	-u USER     Run single test as USER (default: root)
 
 EXAMPLES:
@@ -531,7 +594,7 @@ $0 -x
 EOF
 }
 
-while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:' OPTION; do
+while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:Q:u:I:' OPTION; do
 	case $OPTION in
 	h)
 		usage
@@ -603,6 +666,9 @@ while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:' OPTION; do
 		;;
 	T)
 		TAGS="$OPTARG"
+		;;
+	Q)
+		SERVE_ADDR="$OPTARG"
 		;;
 	u)
 		SINGLETESTUSER="$OPTARG"
@@ -682,6 +748,7 @@ TAGS=${TAGS:='functional'}
 #
 # Attempt to locate the runfiles describing the test workload.
 #
+RUNFILE_DIR=${RUNFILE_DIR:-${0%/*}/../tests/runfiles}
 R=""
 IFS=,
 for RUNFILE in $RUNFILES; do
@@ -712,6 +779,8 @@ RUNFILES=${R#,}
 #
 # "append,atime,bootfs,cachefile,checksum,cp_files,deadman,dos_attributes, ..."
 #
+[ -n "$SERVE_ADDR" ] && serve_tags "$SERVE_ADDR"
+
 if echo "$TAGS" | grep -Eq '^[0-9]+/[0-9]+$' ; then
 	TAGS=$(split_tags)
 fi

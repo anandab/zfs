@@ -118,6 +118,23 @@ if [ -z ${1:-} ]; then
   TESTS='$HOME/zfs/.github/workflows/scripts/qemu-6-tests.sh'
   date "+%s" > /tmp/tsstart
 
+  if [ "$CI_TYPE" = "quick" ]; then
+    QUEUE_RUNFILES="sanity.run"
+  elif [[ "$OS" == freebsd* ]]; then
+    QUEUE_RUNFILES="common.run,freebsd.run"
+  else
+    QUEUE_RUNFILES="common.run,linux.run"
+  fi
+  SCRIPT_COMMON=/dev/null "$HOME/work/zfs/zfs/scripts/zfs-tests.sh" \
+    -r "$QUEUE_RUNFILES" -Q 192.168.122.1:8585 \
+    > /var/tmp/tag-queue.log 2>&1 &
+  TAG_QUEUE_PID=$!
+  trap 'kill "$TAG_QUEUE_PID" 2>/dev/null || true' EXIT
+  curl -sf --retry 10 --retry-connrefused --retry-delay 1 \
+    http://192.168.122.1:8585/ >/dev/null || {
+    cat /var/tmp/tag-queue.log >&2; exit 1
+  }
+
   for ((i=1; i<=VMs; i++)); do
     echo 0 > /tmp/ctr-vm${i}
     IP="192.168.122.1$i"
@@ -253,7 +270,7 @@ fi
 
 # run functional testings and save exitcode
 cd /var/tmp
-TAGS=$NUM/$DEN
+TAGS="http://192.168.122.1:8585/tag"
 sudo dmesg -c > dmesg-prerun.txt
 mount > mount.txt
 df -h > df-prerun.txt
